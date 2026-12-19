@@ -26,9 +26,14 @@ import {
     errorHandler,
 } from "./src/middleware/errorHandler.js";
 
+
 const app = express();
 
+// Trust the Vercel proxy for client IP detection.
+app.set("trust proxy", 1);
+
 app.disable("x-powered-by");
+
 
 app.use(helmet());
 
