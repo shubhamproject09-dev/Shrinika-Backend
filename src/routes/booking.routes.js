@@ -8,6 +8,8 @@ import {
     createBooking,
     getBookings,
     getBookingSummary,
+    getReceivingBookingSummary,
+    getStationBalanceSummary,
     getBookingById,
     updateBooking,
     finalizeBooking,
@@ -15,16 +17,21 @@ import {
     moveBookingToBin,
     getDeletedBookings,
     restoreBooking,
+    getNotifications,
+    markNotificationRead,
 } from "../controllers/booking.controller.js";
 
 const router = Router();
 
-// All booking routes require login.
 router.use(authenticate);
 
-// Summary and Bin routes must come before /:id.
+// Summary, Bin and notification routes before /:id.
 router.get("/summary", getBookingSummary);
+router.get("/receiving-summary", getReceivingBookingSummary);
+router.get("/station-balance-summary", getStationBalanceSummary);
 router.get("/bin", getDeletedBookings);
+router.get("/notifications", getNotifications);
+router.patch("/notifications/:id/read", markNotificationRead);
 
 // Booking list and create.
 router.get("/", getBookings);
@@ -41,7 +48,7 @@ router.patch("/:id/restore", restoreBooking);
 router.get("/:id", getBookingById);
 router.patch("/:id", upload.single("noteImage"), updateBooking);
 
-// Soft delete: record is moved to Bin.
+// Soft delete.
 router.delete("/:id", moveBookingToBin);
 
 export default router;

@@ -19,6 +19,7 @@ import profileRoutes from "./src/routes/profileRoutes.js";
 import stationRoutes from "./src/routes/station.routes.js";
 import partyRoutes from "./src/routes/party.routes.js";
 import bookingRoutes from "./src/routes/booking.routes.js";
+import chatRoutes from "./src/routes/chat.routes.js";
 
 // Error handling middleware
 import {
@@ -33,7 +34,6 @@ const app = express();
 app.set("trust proxy", 1);
 
 app.disable("x-powered-by");
-
 
 app.use(helmet());
 
@@ -100,6 +100,7 @@ app.use("/api/v1/profile", profileRoutes);
 app.use("/api/v1/stations", stationRoutes);
 app.use("/api/v1/parties", partyRoutes);
 app.use("/api/v1/bookings", bookingRoutes);
+app.use("/api/v1/chat", chatRoutes);
 
 // 404 handler
 app.use(notFoundHandler);

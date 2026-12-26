@@ -6,6 +6,8 @@ import Booking from "../models/Booking.js";
 import BookingCounter from "../models/BookingCounter.js";
 import Station from "../models/Station.js";
 import Party from "../models/party.model.js";
+import Notification from "../models/Notification.js";
+import User from "../models/User.js";
 
 const fail = (statusCode, message) => {
     const error = new Error(message);
@@ -71,6 +73,30 @@ const getBookingForUser = async (req, includeDeleted = false) => {
     return booking;
 };
 
+const getBookingForDestinationSupervisor = async (req) => {
+    if (!validObjectId(req.params.id)) {
+        fail(400, "Invalid booking ID.");
+    }
+
+    if (isAdmin(req.user)) {
+        return getBookingForUser(req, false);
+    }
+
+    const assignedStation = await resolveAssignedStation(req.user);
+
+    const booking = await Booking.findOne({
+        _id: req.params.id,
+        isDeleted: false,
+        toStation: assignedStation._id,
+    });
+
+    if (!booking) {
+        fail(404, "Incoming booking not found for your station.");
+    }
+
+    return booking;
+};
+
 const resolveAssignedStation = async (user) => {
     const assigned = String(user?.assignedStation || "").trim();
 
@@ -101,6 +127,28 @@ const resolveAssignedStation = async (user) => {
     }
 
     return station;
+};
+
+const getSupervisorsForStation = async (station) => {
+    const users = await User.find({
+        role: "supervisor",
+        isActive: true,
+        assignedStation: { $ne: "" },
+    }).select("_id assignedStation");
+
+    const stationId = String(station._id);
+    const stationCode = String(station.stationCode || "").trim().toUpperCase();
+    const stationName = String(station.stationName || "").trim().toLowerCase();
+
+    return users.filter((user) => {
+        const assigned = String(user.assignedStation || "").trim();
+
+        return (
+            assigned === stationId ||
+            assigned.toUpperCase() === stationCode ||
+            assigned.toLowerCase() === stationName
+        );
+    });
 };
 
 const getStationForBooking = async (req, fromStationId) => {
@@ -348,6 +396,35 @@ export const createBooking = asyncHandler(async (req, res) => {
             status: "pending",
             isDeleted: false,
         });
+
+        // Notify active supervisors assigned to the destination station.
+        const destinationSupervisors = await getSupervisorsForStation(to);
+
+        if (destinationSupervisors.length > 0) {
+            await Notification.bulkWrite(
+                destinationSupervisors.map((supervisor) => ({
+                    updateOne: {
+                        filter: {
+                            recipient: supervisor._id,
+                            booking: booking._id,
+                            type: "incoming_booking",
+                        },
+                        update: {
+                            $setOnInsert: {
+                                recipient: supervisor._id,
+                                booking: booking._id,
+                                type: "incoming_booking",
+                                title: "New Incoming Booking",
+                                message: `Booking ${booking.bookingId} received from ${from.stationName}.`,
+                                isRead: false,
+                                readAt: null,
+                            },
+                        },
+                        upsert: true,
+                    },
+                }))
+            );
+        }
 
         const result = await populateBooking(
             Booking.findById(booking._id)
@@ -628,14 +705,11 @@ export const updateBooking = asyncHandler(async (req, res) => {
     });
 });
 
-// PATCH /api/v1/bookings/:id/finalize
 export const finalizeBooking = asyncHandler(async (req, res) => {
-    checkPermission(req, "update");
-
-    const booking = await getBookingForUser(req, false);
+    const booking = await getBookingForDestinationSupervisor(req);
 
     if (booking.status !== "pending") {
-        fail(400, "Only pending bookings can be finalized.");
+        fail(400, "Only pending bookings can be marked as paid.");
     }
 
     booking.status = "final";
@@ -646,10 +720,11 @@ export const finalizeBooking = asyncHandler(async (req, res) => {
 
     res.json({
         success: true,
-        message: "Booking finalized successfully.",
+        message: "Booking marked as paid successfully.",
         data: booking,
     });
 });
+
 
 // PATCH /api/v1/bookings/:id/cancel
 export const cancelBooking = asyncHandler(async (req, res) => {
@@ -677,6 +752,11 @@ export const cancelBooking = asyncHandler(async (req, res) => {
     booking.cancellationReason = reason;
 
     await booking.save();
+
+    await Notification.deleteMany({
+        booking: booking._id,
+        type: "incoming_booking",
+    });
 
     res.json({
         success: true,
@@ -759,8 +839,6 @@ export const restoreBooking = asyncHandler(async (req, res) => {
         data: booking,
     });
 });
-
-
 
 /**
  * Convert DD-MM-YYYY into an exact date range in India timezone.
@@ -1087,5 +1165,533 @@ export const getBookingSummary = asyncHandler(async (req, res) => {
             total,
             totalPages: Math.ceil(total / limit),
         },
+    });
+});
+
+export const getReceivingBookingSummary = asyncHandler(async (req, res) => {
+    checkPermission(req, "view");
+
+    const match = {
+        isDeleted: false,
+        status: { $in: ["pending", "final"] },
+    };
+
+    if (req.user.role !== "admin") {
+        const station = await resolveAssignedStation(req.user);
+
+        if (!station) {
+            fail(400, "No station is assigned to this supervisor.");
+        }
+
+        match.toStation = station._id;
+    } else {
+        if (req.query.toStation) {
+            match.toStation = req.query.toStation;
+        }
+
+        if (req.query.fromStation) {
+            match.fromStation = req.query.fromStation;
+        }
+    }
+
+    if (req.query.from) {
+        const fromDate = new Date(req.query.from);
+        if (Number.isNaN(fromDate.getTime())) {
+            fail(400, "Invalid from date.");
+        }
+
+        match.createdAt = {
+            ...(match.createdAt || {}),
+            $gte: fromDate,
+        };
+    }
+
+    if (req.query.to) {
+        const toDate = new Date(req.query.to);
+        if (Number.isNaN(toDate.getTime())) {
+            fail(400, "Invalid to date.");
+        }
+
+        match.createdAt = {
+            ...(match.createdAt || {}),
+            $lte: toDate,
+        };
+    }
+
+    const [summary] = await Booking.aggregate([
+        { $match: match },
+        {
+            $group: {
+                _id: null,
+                totalBookings: { $sum: 1 },
+                totalAmount: { $sum: "$amount" },
+                totalCommission: { $sum: "$commission" },
+                pendingBookings: {
+                    $sum: {
+                        $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
+                    },
+                },
+                finalBookings: {
+                    $sum: {
+                        $cond: [{ $eq: ["$status", "final"] }, 1, 0],
+                    },
+                },
+            },
+        },
+    ]);
+
+    res.json({
+        success: true,
+        data: summary || {
+            totalBookings: 0,
+            totalAmount: 0,
+            totalCommission: 0,
+            pendingBookings: 0,
+            finalBookings: 0,
+        },
+    });
+});
+
+
+export const getStationBalanceSummary = asyncHandler(async (req, res) => {
+    checkPermission(req, "view");
+
+    const isAdminUser = req.user?.role === "admin";
+
+    let assignedStation = null;
+
+    // Supervisor can see only their assigned station's entries.
+    if (!isAdminUser) {
+        assignedStation = await resolveAssignedStation(req.user);
+    }
+
+    const filter = {
+        isDeleted: false,
+        status: { $in: ["pending", "final", "cancelled"] },
+    };
+
+    // Fetch bookings involving the supervisor's station.
+    if (!isAdminUser) {
+        filter.$or = [
+            { fromStation: assignedStation._id },
+            { toStation: assignedStation._id },
+        ];
+    }
+
+    // Optional date filters use bookingDate.
+    if (req.query.fromDate || req.query.toDate) {
+        filter.bookingDate = {};
+
+        if (req.query.fromDate) {
+            const fromDate = new Date(req.query.fromDate);
+
+            if (Number.isNaN(fromDate.getTime())) {
+                fail(400, "Invalid fromDate.");
+            }
+
+            fromDate.setHours(0, 0, 0, 0);
+            filter.bookingDate.$gte = fromDate;
+        }
+
+        if (req.query.toDate) {
+            const toDate = new Date(req.query.toDate);
+
+            if (Number.isNaN(toDate.getTime())) {
+                fail(400, "Invalid toDate.");
+            }
+
+            toDate.setHours(23, 59, 59, 999);
+            filter.bookingDate.$lte = toDate;
+        }
+
+        if (
+            filter.bookingDate.$gte &&
+            filter.bookingDate.$lte &&
+            filter.bookingDate.$gte > filter.bookingDate.$lte
+        ) {
+            fail(400, "fromDate cannot be after toDate.");
+        }
+    }
+
+    // Admin can optionally filter by a station.
+    if (isAdminUser && req.query.stationId) {
+        if (!validObjectId(String(req.query.stationId))) {
+            fail(400, "Invalid stationId.");
+        }
+
+        const stationId = new mongoose.Types.ObjectId(
+            String(req.query.stationId)
+        );
+
+        filter.$or = [
+            { fromStation: stationId },
+            { toStation: stationId },
+        ];
+    }
+
+    const [bookings, allStations] = await Promise.all([
+        Booking.find(filter)
+            .select(
+                "bookingId bookingDate amount commission status fromStation toStation"
+            )
+            .populate("fromStation", "stationName stationCode")
+            .populate("toStation", "stationName stationCode")
+            .sort({ bookingDate: -1, createdAt: -1 })
+            .lean(),
+
+        isAdminUser
+            ? Station.find({})
+                .select("stationName stationCode")
+                .lean()
+            : Promise.resolve([assignedStation.toObject
+                ? assignedStation.toObject()
+                : assignedStation]),
+    ]);
+
+    const stationMap = new Map();
+
+    for (const station of allStations) {
+        const id = String(station._id);
+
+        stationMap.set(id, {
+            stationId: id,
+            stationName: station.stationName || "Unknown Station",
+            stationCode: station.stationCode || "",
+            outgoingAmount: 0,
+            incomingAmount: 0,
+            balance: 0,
+            outgoingBookings: 0,
+            incomingBookings: 0,
+            cancelledOutgoingAmount: 0,
+            cancelledIncomingAmount: 0,
+        });
+    }
+
+    const totals = {
+        totalBookings: 0,
+        totalAmount: 0,
+        paidBookings: 0,
+        paidAmount: 0,
+        pendingBookings: 0,
+        pendingAmount: 0,
+        cancelledBookings: 0,
+        cancelledAmount: 0,
+        activeBookings: 0,
+        activeAmount: 0,
+        totalCommission: 0,
+    };
+
+    for (const booking of bookings) {
+        const amount = Number(booking.amount) || 0;
+        const commission = Number(booking.commission) || 0;
+        const from = booking.fromStation;
+        const to = booking.toStation;
+        const isCancelled = booking.status === "cancelled";
+
+        totals.totalBookings += 1;
+        totals.totalAmount += amount;
+        totals.totalCommission += commission;
+
+        if (booking.status === "final") {
+            totals.paidBookings += 1;
+            totals.paidAmount += amount;
+        } else if (booking.status === "pending") {
+            totals.pendingBookings += 1;
+            totals.pendingAmount += amount;
+        } else if (isCancelled) {
+            totals.cancelledBookings += 1;
+            totals.cancelledAmount += amount;
+        }
+
+        if (!isCancelled) {
+            totals.activeBookings += 1;
+            totals.activeAmount += amount;
+        }
+
+        const fromId = from?._id ? String(from._id) : null;
+        const toId = to?._id ? String(to._id) : null;
+
+        if (fromId && !stationMap.has(fromId)) {
+            stationMap.set(fromId, {
+                stationId: fromId,
+                stationName: from.stationName || "Unknown Station",
+                stationCode: from.stationCode || "",
+                outgoingAmount: 0,
+                incomingAmount: 0,
+                balance: 0,
+                outgoingBookings: 0,
+                incomingBookings: 0,
+                cancelledOutgoingAmount: 0,
+                cancelledIncomingAmount: 0,
+            });
+        }
+
+        if (toId && !stationMap.has(toId)) {
+            stationMap.set(toId, {
+                stationId: toId,
+                stationName: to.stationName || "Unknown Station",
+                stationCode: to.stationCode || "",
+                outgoingAmount: 0,
+                incomingAmount: 0,
+                balance: 0,
+                outgoingBookings: 0,
+                incomingBookings: 0,
+                cancelledOutgoingAmount: 0,
+                cancelledIncomingAmount: 0,
+            });
+        }
+
+        // Cancelled bookings stay visible in totals/history,
+        // but do not affect the active station balance.
+        if (isCancelled) {
+            if (fromId && stationMap.has(fromId)) {
+                stationMap.get(fromId).cancelledOutgoingAmount += amount;
+            }
+
+            if (toId && stationMap.has(toId)) {
+                stationMap.get(toId).cancelledIncomingAmount += amount;
+            }
+
+            continue;
+        }
+
+        // Outgoing: positive; incoming: negative.
+        if (fromId && stationMap.has(fromId)) {
+            const row = stationMap.get(fromId);
+            row.outgoingAmount += amount;
+            row.balance += amount;
+            row.outgoingBookings += 1;
+        }
+
+        if (toId && stationMap.has(toId)) {
+            const row = stationMap.get(toId);
+            row.incomingAmount += amount;
+            row.balance -= amount;
+            row.incomingBookings += 1;
+        }
+    }
+
+    const money = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+
+    for (const key of Object.keys(totals)) {
+        if (key.endsWith("Amount") || key === "totalCommission") {
+            totals[key] = money(totals[key]);
+        }
+    }
+
+    const stationSummary = [...stationMap.values()]
+        .map((row) => ({
+            ...row,
+            outgoingAmount: money(row.outgoingAmount),
+            incomingAmount: money(row.incomingAmount),
+            balance: money(row.balance),
+            cancelledOutgoingAmount: money(row.cancelledOutgoingAmount),
+            cancelledIncomingAmount: money(row.cancelledIncomingAmount),
+        }))
+        .sort((a, b) => a.stationName.localeCompare(b.stationName));
+
+    res.json({
+        success: true,
+        data: {
+            totals,
+            stations: stationSummary,
+            balanceRule:
+                "Pending and paid bookings affect balance; cancelled bookings do not.",
+            commissionRule:
+                "Commission is reported separately and is not deducted from balance.",
+        },
+    });
+});
+
+
+
+/**
+ * GET /api/v1/bookings/notifications
+ * Get notifications belonging to the logged-in user,
+ * with complete booking details for the incoming bookings table.
+ */
+export const getNotifications = asyncHandler(async (req, res) => {
+    const page = Math.max(
+        1,
+        Number.parseInt(req.query.page, 10) || 1
+    );
+
+    const limit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(req.query.limit, 10) || 20)
+    );
+
+    const skip = (page - 1) * limit;
+
+    const allowedStatuses = ["pending", "final", "cancelled"];
+    const requestedStatus = String(req.query.status || "").toLowerCase();
+
+    const populateBooking = [
+        {
+            path: "fromStation",
+            select: "stationName stationCode name",
+        },
+        {
+            path: "toStation",
+            select: "stationName stationCode name",
+        },
+        {
+            path: "senderParty",
+            select: "partyName name",
+        },
+        {
+            path: "receiverParty",
+            select: "partyName name",
+        },
+    ];
+
+    /*
+     * ADMIN:
+     * Notification collection par depend nahi karna.
+     * Booking collection se sabhi non-deleted bookings laani hain.
+     */
+    if (req.user?.role === "admin") {
+        const bookingFilter = {
+            isDeleted: { $ne: true },
+        };
+
+        if (allowedStatuses.includes(requestedStatus)) {
+            bookingFilter.status = requestedStatus;
+        }
+
+        const [bookings, total] = await Promise.all([
+            Booking.find(bookingFilter)
+                .populate(populateBooking)
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+
+            Booking.countDocuments(bookingFilter),
+        ]);
+
+        // Frontend ko existing notification response structure hi milega.
+        const notifications = bookings.map((booking) => ({
+            _id: booking._id,
+            booking,
+            isRead: true,
+            createdAt: booking.createdAt,
+        }));
+
+        return res.status(200).json({
+            success: true,
+            data: notifications,
+            unreadCount: 0,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+            },
+        });
+    }
+
+    /*
+     * SUPERVISOR:
+     * Existing notification-based behavior preserve rahega.
+     */
+    const notificationFilter = {
+        recipient: req.user._id,
+    };
+
+    if (req.query.unread === "true") {
+        notificationFilter.isRead = false;
+    }
+
+    const [notifications, total, unreadCount] = await Promise.all([
+        Notification.find(notificationFilter)
+            .populate({
+                path: "booking",
+                select: [
+                    "bookingId",
+                    "status",
+                    "bookingDate",
+                    "fromStation",
+                    "toStation",
+                    "senderParty",
+                    "receiverParty",
+                    "tokenNumber",
+                    "noteNumber",
+                    "noteImage",
+                    "receiverContactNumber",
+                    "amount",
+                    "commission",
+                    "isDeleted",
+                    "createdAt",
+                ].join(" "),
+                populate: populateBooking,
+            })
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+
+        Notification.countDocuments(notificationFilter),
+
+        Notification.countDocuments({
+            recipient: req.user._id,
+            isRead: false,
+        }),
+    ]);
+
+    const validNotifications = notifications.filter(
+        (notification) =>
+            notification.booking &&
+            notification.booking.isDeleted !== true
+    );
+
+    return res.status(200).json({
+        success: true,
+        data: validNotifications,
+        unreadCount,
+        pagination: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+        },
+    });
+});
+
+
+/**
+ * PATCH /api/v1/bookings/notifications/:id/read
+ * Mark the logged-in user's notification as read.
+ */
+export const markNotificationRead = asyncHandler(async (req, res) => {
+    if (!validObjectId(req.params.id)) {
+        fail(400, "Invalid notification ID.");
+    }
+
+    const notification = await Notification.findOneAndUpdate(
+        {
+            _id: req.params.id,
+            recipient: req.user._id,
+        },
+        {
+            $set: {
+                isRead: true,
+                readAt: new Date(),
+            },
+        },
+        {
+            new: true,
+            runValidators: true,
+        }
+    );
+
+    if (!notification) {
+        fail(404, "Notification not found.");
+    }
+
+    res.json({
+        success: true,
+        message: "Notification marked as read.",
+        data: notification,
     });
 });
